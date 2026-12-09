@@ -134,6 +134,16 @@ function Get-QmEverythingClients {
     [Diagnostics.Process]::GetProcessesByName('Everything') | Where-Object { $_.SessionId -ne 0 }
 }
 
+function Get-QmEverythingQuietState {
+    param([string]$Root, [string]$Cycle)
+
+    $state = [IO.File]::ReadAllText((Join-Path $Root 'state.json')) | ConvertFrom-Json
+    if ($Cycle -cnotmatch '^[0-9a-f]{32}$' -or $state.everythingQuietCycle -cne $Cycle) {
+        throw '静音状态已改变，忽略旧批次。'
+    }
+    return $state
+}
+
 function Confirm-QmEverythingForOffline {
     [CmdletBinding()]
     param([string]$Root, [string]$Cycle, [switch]$RequestExit, [int]$TimeoutSeconds = 35)
@@ -142,30 +152,54 @@ function Confirm-QmEverythingForOffline {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $requested = $false
     do {
-        $state = [IO.File]::ReadAllText((Join-Path $Root 'state.json')) | ConvertFrom-Json
-        if ($Cycle -notmatch '^[0-9a-f]{32}$' -or $state.everythingQuietCycle -cne $Cycle) {
-            throw '静音状态已改变，取消本次脱机。'
-        }
+        $state = Get-QmEverythingQuietState -Root $Root -Cycle $Cycle
         $clients = @(Get-QmEverythingClients)
         if ($clients.Count -eq 0) { return }
         if (-not $RequestExit) { throw 'Everything 正在运行，保留磁盘在线。' }
 
         $since = [datetimeoffset]$state.everythingQuietSinceUtc
+        $startedAfterQuiet = $false
         foreach ($client in $clients) {
-            if ($client.StartTime.ToUniversalTime() -gt $since.UtcDateTime) {
-                throw '本次静音后重新打开了 Everything，保留进程及在线磁盘。'
+            try {
+                if ($client.StartTime.ToUniversalTime() -gt $since.UtcDateTime) {
+                    $startedAfterQuiet = $true
+                    break
+                }
+            } catch {
+                # The short-lived exit command can disappear between enumeration and StartTime.
+                if (-not $client.HasExited) { throw }
             }
         }
-        if (-not $requested) {
+        if (-not $requested -and -not $startedAfterQuiet) {
             # Run the installed WinExe in its registered interactive user session.
             Start-ScheduledTask -TaskPath '\Everything NightIndex\' -TaskName 'QuietMode-Window' -ErrorAction Stop
             $requested = $true
         }
         if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+            # A new process can be the exit command itself. Only block if one is still present at the deadline.
+            if ($startedAfterQuiet) { throw '本次静音后重新打开了 Everything，保留进程及在线磁盘。' }
             throw '等待 Everything 退出超时，保留磁盘在线。'
         }
         Start-Sleep -Milliseconds 250
     } while ($true)
 }
 
-Export-ModuleMember -Function Get-QmEverythingTaskXml, Set-QmEverythingWindowTask, Confirm-QmEverythingForOffline
+function Complete-QmEverythingOffline {
+    [CmdletBinding()]
+    param([string]$Root, [string]$Cycle, [object[]]$DiskResults)
+
+    if ($DiskResults.Count -eq 0) { return }
+    foreach ($disk in $DiskResults) {
+        if (-not $disk.success -or -not $disk.verified -or $disk.actualState -ne 'offline') { return }
+    }
+
+    $null = Get-QmEverythingQuietState -Root $Root -Cycle $Cycle
+    $path = Join-Path $Root 'everything-offline-complete.txt'
+    if ([IO.File]::Exists($path) -and [IO.File]::ReadAllText($path) -ceq $Cycle) { return }
+
+    # 先发布完成批次，交互任务即使无法立即触发，也能在下次定时运行时恢复。
+    [IO.File]::WriteAllText($path, $Cycle, [Text.Encoding]::ASCII)
+    Start-ScheduledTask -TaskPath '\Everything NightIndex\' -TaskName 'QuietMode-Window' -ErrorAction Stop
+}
+
+Export-ModuleMember -Function Get-QmEverythingTaskXml, Set-QmEverythingWindowTask, Confirm-QmEverythingForOffline, Complete-QmEverythingOffline

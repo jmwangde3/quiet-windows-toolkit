@@ -185,6 +185,12 @@ try {
                 if ($bad.Count -gt 0) {
                     $status = 'failed'
                     $err = (($bad | ForEach-Object { "$($_.friendlyName):$($_.errorCode) $($_.errorMessage)" }) -join '; ')
+                } elseif ($action -eq 'night' -and $op -eq 'offline') {
+                    try {
+                        Complete-QmEverythingOffline -Root $Root -Cycle $cycle -DiskResults $r.results
+                    } catch {
+                        Add-WorkerLog ('{0} [night] 无法通知 Everything 恢复：{1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $_.Exception.Message)
+                    }
                 }
             }
             'spindown' {

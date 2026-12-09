@@ -10,9 +10,9 @@ BeforeAll {
     # （PowerShell 用 & 调 GUI 程序不会等待，$LASTEXITCODE 不可信）。
     $script:exe = Join-Path $repo 'QuietMode\build\bin\Release\QuietMode.exe'
 
-    function Set-EverythingTestState([hashtable]$State) {
+    function Set-EverythingTestState([hashtable]$State, [string]$Root = $TestDrive) {
         $json = $State | ConvertTo-Json
-        [IO.File]::WriteAllText((Join-Path $TestDrive 'state.json'), $json, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $Root 'state.json'), $json, [Text.UTF8Encoding]::new($false))
     }
 
     function Get-EverythingTestPhase {
@@ -33,6 +33,17 @@ Describe 'Everything follows the current QuietMode state' {
         (Get-EverythingTestPhase).Key | Should -Be "quiet/$cycle"
         Set-EverythingTestState @{ everythingQuietCycle = $cycle; everythingQuietSinceUtc = $since; autoSilentActive = $true }
         (Get-EverythingTestPhase).Key | Should -Be "quiet/$cycle"
+    }
+
+    It 'restores while quiet remains active only for the completed disk cycle' {
+        $cycle = '0123456789abcdef0123456789abcdef'
+        $nextCycle = 'fedcba9876543210fedcba9876543210'
+        Set-EverythingTestState @{ everythingQuietCycle = $cycle; autoSilentActive = $true }
+        [IO.File]::WriteAllText((Join-Path $TestDrive 'everything-offline-complete.txt'), $cycle)
+        (Get-EverythingTestPhase).Key | Should -Be "offline/$cycle"
+
+        Set-EverythingTestState @{ everythingQuietCycle = $nextCycle; autoSilentActive = $true }
+        (Get-EverythingTestPhase).Key | Should -Be "quiet/$nextCycle"
     }
 
     It 'restores on manual off even if day restoration has not finished' {
@@ -112,12 +123,13 @@ Describe 'Everything before disk offline' {
             Mock Get-QmEverythingClients {
                 $script:clientReads++
                 if ($script:clientReads -eq 1) { [pscustomobject]@{ StartTime=[datetime]'2026-11-26' } }
+                if ($script:clientReads -eq 2) { [pscustomobject]@{ StartTime=[datetime]'2026-11-29' } }
             }
             Confirm-QmEverythingForOffline -Root $rootPath -Cycle $cycle -RequestExit
             Should -Invoke Start-ScheduledTask -Times 1 -Exactly -ParameterFilter {
                 $TaskName -eq 'QuietMode-Window' -and $TaskPath -eq '\Everything NightIndex\'
             }
-            $script:clientReads | Should -Be 2
+            $script:clientReads | Should -Be 3
         }
     }
 
@@ -136,7 +148,7 @@ Describe 'Everything before disk offline' {
 
     It 'preserves a manual relaunch both before waiting and immediately before offline' {
         Mock Get-QmEverythingClients -ModuleName QuietMode.Everything { [pscustomobject]@{ StartTime=[datetime]'2026-11-29' } }
-        { Confirm-QmEverythingForOffline -Root $TestDrive -Cycle $script:cycle -RequestExit } | Should -Throw '*重新打开*'
+        { Confirm-QmEverythingForOffline -Root $TestDrive -Cycle $script:cycle -RequestExit -TimeoutSeconds 0 } | Should -Throw '*重新打开*'
         { Confirm-QmEverythingForOffline -Root $TestDrive -Cycle $script:cycle } | Should -Throw '*正在运行*'
         Should -Invoke Start-ScheduledTask -ModuleName QuietMode.Everything -Times 0 -Exactly
     }
@@ -145,5 +157,50 @@ Describe 'Everything before disk offline' {
         Set-EverythingTestState @{ everythingQuietCycle='' }
         { Confirm-QmEverythingForOffline -Root $TestDrive -Cycle $script:cycle } | Should -Throw '*已改变*'
         Should -Invoke Start-ScheduledTask -ModuleName QuietMode.Everything -Times 0 -Exactly
+    }
+}
+
+Describe 'Everything after disk offline' {
+    BeforeEach {
+        $script:cycle = '0123456789abcdef0123456789abcdef'
+        $script:root = (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName
+        $script:marker = Join-Path $script:root 'everything-offline-complete.txt'
+        $script:offline = @{ success = $true; verified = $true; actualState = 'offline' }
+        Set-EverythingTestState @{ everythingQuietCycle = $script:cycle } -Root $script:root
+        Mock Start-ScheduledTask -ModuleName QuietMode.Everything {}
+    }
+
+    It 'publishes all disks offline before triggering restoration and does so once per cycle' {
+        Mock Start-ScheduledTask -ModuleName QuietMode.Everything {
+            [IO.File]::ReadAllText($script:marker) | Should -Be $script:cycle
+        }
+        Complete-QmEverythingOffline -Root $script:root -Cycle $script:cycle -DiskResults @($script:offline, $script:offline)
+        Complete-QmEverythingOffline -Root $script:root -Cycle $script:cycle -DiskResults @($script:offline)
+        Should -Invoke Start-ScheduledTask -ModuleName QuietMode.Everything -Times 1 -Exactly -ParameterFilter {
+            $TaskName -eq 'QuietMode-Window' -and $TaskPath -eq '\Everything NightIndex\'
+        }
+    }
+
+    It 'keeps the disk exit gate pending with no targets, partial failure, or no verified state' {
+        Complete-QmEverythingOffline -Root $script:root -Cycle $script:cycle -DiskResults @()
+        Complete-QmEverythingOffline -Root $script:root -Cycle $script:cycle -DiskResults @(
+            $script:offline, @{ success = $false; verified = $true; actualState = 'online' }
+        )
+        Complete-QmEverythingOffline -Root $script:root -Cycle $script:cycle -DiskResults @(
+            @{ success = $true; verified = $false; actualState = 'offline' }
+        )
+        $script:marker | Should -Not -Exist
+        Should -Invoke Start-ScheduledTask -ModuleName QuietMode.Everything -Times 0 -Exactly
+    }
+
+    It 'rejects a stale cycle and retains the current completion when the scheduler is unavailable' {
+        { Complete-QmEverythingOffline -Root $script:root -Cycle ('f' * 32) -DiskResults @($script:offline) } |
+            Should -Throw '*已改变*'
+        $script:marker | Should -Not -Exist
+
+        Mock Start-ScheduledTask -ModuleName QuietMode.Everything { throw 'task unavailable' }
+        { Complete-QmEverythingOffline -Root $script:root -Cycle $script:cycle -DiskResults @($script:offline) } |
+            Should -Throw '*task unavailable*'
+        [IO.File]::ReadAllText($script:marker) | Should -Be $script:cycle
     }
 }

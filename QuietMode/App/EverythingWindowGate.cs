@@ -17,8 +17,9 @@ namespace QuietMode.App
     /// （隐藏是在进程起来之后才 ShowWindow）。`QuietMode.exe` 是 WinExe（GUI 子系统），
     /// 从任务启动不创建任何控制台，从根上消除闪窗。
     ///
-    /// 判定语义与旧 `powershell/Worker/Invoke-EverythingWindow.ps1` 等价：
-    ///   - state.json 的 everythingQuietCycle 非空 = 本次静音激活，空 = 常态；
+    /// 计划任务根据当前静音批次和磁盘脱机结果决定是否启动 Everything。
+    ///   - 当前静音批次尚未完成磁盘脱机时退出，确认完成后恢复 Everything；
+    ///   - state.json 的 everythingQuietCycle 为空时按常态启动；
     ///   - stamp 相同就直接返回（绝大多数分钟走这条，无副作用）；
     ///   - 静音期间若 Everything 晚于本次激活才启动，视为用户手动打开，不强关；
     ///   - 只在动作成功后写 stamp，失败留给下一次重试。
@@ -32,7 +33,7 @@ namespace QuietMode.App
 
         private struct GateState
         {
-            public string Key;        // "quiet/<cycle>" 或 "normal"
+            public string Key;        // "quiet/<cycle>"、"offline/<cycle>" 或 "normal"
             public bool Quiet;
             public DateTime? Since;   // 本次静音激活时刻（UTC）；legacy 或常态为 null
         }
@@ -140,6 +141,13 @@ namespace QuietMode.App
             st.Key = st.Quiet ? "quiet/" + cycle : "normal";
             if (st.Quiet && cycle != "legacy")
             {
+                string offlinePath = Path.Combine(root, "everything-offline-complete.txt");
+                if (File.Exists(offlinePath) && File.ReadAllText(offlinePath, Encoding.ASCII) == cycle)
+                {
+                    st.Quiet = false;
+                    st.Key = "offline/" + cycle;
+                    return st;
+                }
                 string since = state["everythingQuietSinceUtc"].AsString("");
                 if (!string.IsNullOrEmpty(since))
                 {
